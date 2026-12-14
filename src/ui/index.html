@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FM Gomez</title>
+<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="panels.css">
+</head>
+<body>
+<header>
+  <div class="brand"><img src="crest.svg" alt=""><span>FM <strong>GOMEZ</strong></span></div>
+  <nav id="tabs">
+    <button data-view="search" class="active"><i data-i="search"></i>Player search</button>
+    <button data-view="stars"><i data-i="star"></i>Shortlist <b id="nstars">0</b></button>
+    <button data-view="compare"><i data-i="compare"></i>Compare <b id="ncompare">0</b></button>
+  </nav>
+  <div class="grow"></div>
+  <div class="club" id="career"><b>Football Manager 27</b><small>Checking game…</small></div>
+  <button class="primary" id="refresh" title="Read the current career from FM27 (F5)"><i data-i="refresh"></i><span>Refresh game</span></button>
+  <button id="help" class="icon" aria-label="Help and data sources" title="Help and data sources"><i data-i="info"></i></button>
+</header>
+<div id="track" hidden><div></div></div>
+<div id="notice" hidden></div>
+<div id="app">
+  <aside id="sidebar">
+    <div class="cap"><h2><i data-i="tune"></i>Filters</h2><button class="link" id="reset">Reset all</button></div>
+    <div id="sections" class="switch">
+      <button data-section="profile" class="active">Profile</button><button data-section="contract">Contract</button><button data-section="more">More</button>
+    </div>
+    <div id="criteria" class="flow"></div>
+    <div class="asideFoot">
+      <button id="attributes"><i data-i="sliders"></i>Attributes <b id="nattrs">0</b><span class="grow"></span><i data-i="right"></i></button>
+      <div class="row"><button id="save"><i data-i="save"></i>Save search</button><button id="saved"><i data-i="folder"></i>Saved <span id="nsaved"></span></button></div>
+    </div>
+  </aside>
+  <main id="list">
+    <div class="titleline">
+      <button class="icon" id="collapse" title="Show or hide filters" aria-label="Show or hide filters"><i data-i="panel"></i></button>
+      <h1 id="heading">Player search</h1>
+      <div class="grow"></div>
+      <label class="searchbox"><i data-i="search"></i><input id="query" type="search" placeholder="Name, club, nation or ID" autocomplete="off" spellcheck="false" aria-label="Search"><kbd>Ctrl K</kbd></label>
+      <button id="export"><i data-i="export"></i>Export CSV</button>
+    </div>
+    <div id="presets"></div>
+    <div id="pills" hidden></div>
+    <div class="tablecard">
+      <div class="controls">
+        <div id="total" aria-live="polite">Opening database…</div>
+        <div class="grow"></div>
+        <label class="sortview">View <select id="mode" aria-label="Results view"><option value="overview">Overview</option><option value="market">Transfers</option><option value="physical">Physical</option><option value="technical">Technical</option><option value="mental">Mental</option><option value="keeping">Goalkeeping</option><option value="hidden">Hidden</option><option value="custom">Custom</option></select></label>
+        <button id="columns"><i data-i="columns"></i>Columns</button>
+      </div>
+      <div id="viewport" class="flow">
+        <table id="grid"><thead></thead><tbody></tbody></table>
+        <div class="blank" id="blank" hidden></div>
+      </div>
+      <div class="pager">
+        <span id="position"></span>
+        <div class="grow"></div>
+        <select id="size" aria-label="Rows per page"><option value="50">50 rows</option><option value="100">100 rows</option><option value="250">250 rows</option></select>
+        <div id="pageButtons"></div>
+      </div>
+    </div>
+  </main>
+  <section id="comparison" class="flow" hidden></section>
+</div>
+<footer>
+  <span id="connection"></span><span id="last"></span><button id="version" class="link"></button>
+  <div class="grow"></div><button id="date" class="link"></button>
+  <span class="secure"><i data-i="lock"></i>Read-only</span>
+</footer>
+<dialog id="dialog"></dialog>
+<div role="status" id="toast" hidden></div>
+<script src="engine.js"></script><script src="app.js"></script><script src="panels.js"></script>
+</body>
+</html>
+

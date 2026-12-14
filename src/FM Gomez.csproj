@@ -11,6 +11,7 @@
     <RootNamespace>Gomez</RootNamespace>
     <Version>1.0.0</Version>
     <Product>FM Gomez</Product>
+    <ApplicationIcon>crest.ico</ApplicationIcon>
     <Description>Local player scouting for Football Manager 27</Description>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <PublishSingleFile>true</PublishSingleFile>
