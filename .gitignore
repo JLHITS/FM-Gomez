@@ -1,0 +1,12 @@
+/work/
+/outputs/
+bin/
+obj/
+.vs/
+*.user
+*.suo
+*.tmp
+*.fm
+*.csv
+*.jsonl
+*.log
