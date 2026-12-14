@@ -9,7 +9,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AssemblyName>FM Gomez</AssemblyName>
     <RootNamespace>Gomez</RootNamespace>
-    <Version>1.0.0</Version>
+    <Version>1.1.0</Version>
     <Product>FM Gomez</Product>
     <ApplicationIcon>crest.ico</ApplicationIcon>
     <Description>Local player scouting for Football Manager 27</Description>

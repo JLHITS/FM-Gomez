@@ -75,10 +75,11 @@ internal static class Live
             string[] extra = ["Ambition", "Loyalty", "Professionalism", "Adaptability", "Pressure", "Sportsmanship", "Temperament", "Controversy", "LeftFoot", "RightFoot"];
             var meta = new
             {
-                schema = 1, scanned = DateTimeOffset.Now, version = Dumper.GameVersion, verified = Dumper.VersionOk && Dumper.GameVersion != null,
-                club = Dumper.MyClub, manager = Dumper.ManagerName, gameDate = Dumper.GameDate?.ToString("yyyy-MM-dd"),
+                schema = 1, revision = 2, scanned = DateTimeOffset.Now, version = Dumper.GameVersion, verified = Dumper.VersionOk && Dumper.GameVersion != null,
+                club = Dumper.MyClub, clubRep = Dumper.MyClubRep, manager = Dumper.ManagerName, gameDate = Dumper.GameDate?.ToString("yyyy-MM-dd"),
                 gameYear = Dumper.GameYear, count = ordered.Length, keys = keys.Concat(extra).ToArray(),
-                positions = Fields.Positions.Select(p => p.key).ToArray()
+                positions = Fields.Positions.Select(p => p.key).ToArray(),
+                places = Dumper.Places
             };
             using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 17))
             using (var writer = new Utf8JsonWriter(stream, new() { Encoder = Json.Encoder }))
@@ -99,12 +100,13 @@ internal static class Live
                     string dob = p.BirthYear > 0 ? new DateTime(p.BirthYear, 1, 1).AddDays(p.BirthDoy - 1).ToString("yyyy-MM-dd") : null;
                     JsonSerializer.Serialize(writer, new
                     {
-                        id = p.Uid, name = p.Name, dob, nat = p.Nat.FirstOrDefault(), club = p.Club, div = p.Div, gender = p.Gender,
+                        id = p.Uid, name = p.Name, full = p.FullName != p.Name ? p.FullName : null, dob, nat = p.Nat.FirstOrDefault(), club = p.Club, div = p.Div, gender = p.Gender,
                         owner = p.OwnerClub != p.Club ? p.OwnerClub : null, team = p.TeamType,
                         ca = p.Ca, pa = p.Pa, height = p.Height, wage = p.Wage, value = p.Value, expires = p.Expires,
                         caps = p.Caps, goals = p.Goals, contract = p.ContractType, playing = p.PlayingTime, shirt = p.Shirt,
                         signed = p.Signed, asking = p.GuideValue, listed = p.Listed, loanListed = p.LoanListed, nfs = p.NotForSale, release = p.SetForRelease,
-                        deal = p.TransferTo, when = p.TransferDate, rep = p.CurRep, world = p.WorldRep, clubRep = p.ClubRep,
+                        deal = p.TransferTo, when = p.TransferDate, rep = p.CurRep, world = p.WorldRep, home = p.HomeRep, clubRep = p.ClubRep,
+                        divRep = p.DivRep, born = p.Born >= 0 ? p.Born : (int?)null,
                         pos = p.Suitability, a
                     }, Json);
                     if (++written % 10000 == 0)

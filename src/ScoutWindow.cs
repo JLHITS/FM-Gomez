@@ -11,10 +11,14 @@ internal sealed class ScoutWindow : Form
     const string Origin = "https://gomez.invalid/";
     readonly WebView2 view = new() { Dock = DockStyle.Fill, DefaultBackgroundColor = Color.FromArgb(15, 19, 25), AllowExternalDrop = false };
     CoreWebView2 Web => view.CoreWebView2;
-    bool scanning;
+    bool scanning, checking, installing;
     Process scanner;
-    public ScoutWindow()
+    Updater.Release latest;
+    readonly string updatedFrom;
+    readonly CancellationTokenSource closing = new();
+    public ScoutWindow(string updatedFrom = null)
     {
+        this.updatedFrom = updatedFrom;
         Text = "FM Gomez";
         BackColor = view.DefaultBackgroundColor;
         AutoScaleMode = AutoScaleMode.Dpi;
@@ -26,7 +30,11 @@ internal sealed class ScoutWindow : Form
         if (area.Width <= Width + 120 || area.Height <= Height + 40) WindowState = FormWindowState.Maximized;
         Controls.Add(view);
         Shown += Start;
-        FormClosing += (_,_) => { try { if (scanner is { HasExited: false }) scanner.Kill(); } catch { } };
+        FormClosing += (_,_) =>
+        {
+            closing.Cancel();
+            try { if (scanner is { HasExited: false }) scanner.Kill(); } catch { }
+        };
     }
 
     async void Start(object sender, EventArgs e)
@@ -135,12 +143,22 @@ internal sealed class ScoutWindow : Form
         if (args.Source != Origin) return;
         try
         {
-            switch (args.TryGetWebMessageAsString())
+            string message = args.TryGetWebMessageAsString();
+            if (message.StartsWith("copy:", StringComparison.Ordinal))
+            {
+                Copy(message[5..]);
+                return;
+            }
+            switch (message)
             {
                 case "ready":
                     var running = Live.Running();
-                    Post(new { ready = true, running, cached = File.Exists(Live.Database), scanning });
+                    Post(new { ready = true, running, cached = File.Exists(Live.Database), scanning, version = Updater.CurrentText, updatedFrom });
                     break;
+                case "update-check": await CheckForUpdate(false); break;
+                case "update-check-manual": await CheckForUpdate(true); break;
+                case "update-install": await InstallUpdate(); break;
+                case "update-page": Updater.OpenPage(latest?.Page); break;
                 case "clock":
                     if (!scanning)
                     {
@@ -148,10 +166,64 @@ internal sealed class ScoutWindow : Form
                         Post(new { clock = true, day, running = day != null || Live.Running() });
                     }
                     break;
-                case "refresh": if (!scanning) await RefreshGame(); break;
+                case "refresh": if (!scanning && !installing) await RefreshGame(); break;
             }
         }
         catch (Exception ex) { Post(new { error = ex.Message }); }
+    }
+
+    void Copy(string text)
+    {
+        text = text.Trim();
+        if (text.Length is 0 or > 200) return;
+        try
+        {
+            Clipboard.SetDataObject(text, true, 10, 60);
+            Post(new { copied = text });
+        }
+        catch (System.Runtime.InteropServices.ExternalException) { Post(new { message = "The clipboard is busy. Try again." }); }
+    }
+
+    async Task CheckForUpdate(bool manual)
+    {
+        if (checking || installing) return;
+        checking = true;
+        try
+        {
+            var release = await Updater.Latest(closing.Token);
+            if (release != null && release.Version > Updater.Current)
+            {
+                latest = release;
+                Post(new { update = new { version = release.Version.ToString(3), notes = release.Notes, size = release.Size, page = release.Page } });
+            }
+            else if (manual) Post(new { upToDate = true, version = Updater.CurrentText });
+        }
+        catch (Exception ex) when (!closing.IsCancellationRequested)
+        {
+            if (manual) Post(new { updateError = "Could not check for updates. " + ex.Message });
+        }
+        finally { checking = false; }
+    }
+
+    async Task InstallUpdate()
+    {
+        if (latest == null || installing) return;
+        if (scanning) { Post(new { updateError = "Wait for the game read to finish, then update." }); return; }
+        installing = true;
+        try
+        {
+            Post(new { updateProgress = 0 });
+            string file = await Updater.Download(latest, n => { if (!IsDisposed) BeginInvoke(() => Post(new { updateProgress = n })); }, closing.Token);
+            Updater.Install(file);
+            Post(new { restarting = latest.Version.ToString(3) });
+            await Task.Delay(500);
+            Close();
+        }
+        catch (Exception ex) when (!closing.IsCancellationRequested)
+        {
+            Post(new { updateError = ex.Message, page = latest.Page });
+        }
+        finally { installing = false; }
     }
 
     async Task RefreshGame()
