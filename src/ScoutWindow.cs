@@ -73,7 +73,9 @@ internal sealed class ScoutWindow : Form
         {
             if (path == "players.json")
             {
-                stream = new FileStream(Live.Database, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 1 << 17, FileOptions.SequentialScan);
+                // Chromium may retain the response stream after fetch completes. Never
+                // pass it a file handle to the snapshot that the next read must replace.
+                stream = new MemoryStream(File.ReadAllBytes(Live.Database), writable: false);
                 mime = "application/json";
             }
             else if (path != null && !path.Contains('/') && !path.Contains('\\'))
@@ -86,7 +88,7 @@ internal sealed class ScoutWindow : Form
                 };
             }
         }
-        catch (IOException) { }
+        catch (Exception err) when (err is IOException or UnauthorizedAccessException) { }
         bool ok = stream != null;
         e.Response = Web.Environment.CreateWebResourceResponse(stream ?? new MemoryStream(), ok ? 200 : 404,
             ok ? "OK" : "Not found", $"Content-Type: {mime}; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");

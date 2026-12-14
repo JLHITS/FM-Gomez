@@ -10,8 +10,8 @@ static class Program
         using var mutex = new Mutex(true, @"Local\FMGomez.UI.v1", out bool first);
         if (!first)
         {
-            using var signal = EventWaitHandle.OpenExisting(@"Local\FMGomez.Show.v1");
-            signal.Set();
+            if (EventWaitHandle.TryOpenExisting(@"Local\FMGomez.Show.v1", out var signal))
+                using (signal) signal.Set();
             return 0;
         }
         using var show = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\FMGomez.Show.v1");

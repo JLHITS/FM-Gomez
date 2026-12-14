@@ -36,8 +36,8 @@ function notice(message){
 }
 const post=s=>window.chrome.webview.postMessage(s);
 const modes={
- overview:['age','position','nat','club','ca','pa','room','value','wage','expires','foot','height','div'],
- market:['age','position','club','ca','pa','value','wage','expires','contract','status','asking','owner','deal','when','playing'],
+ overview:['age','position','nat','club','ca','pa','room','value','wage','expires','foot','height'],
+ market:['age','position','club','ca','pa','value','wage','expires','contract','status','asking','owner','deal','when','playing','div'],
  physical:['age','position','height','foot',...Scout.groups.Physical,'ca','pa'],
  technical:['age','position',...Scout.groups.Technical],mental:['age','position',...Scout.groups.Mental],
  hidden:['age','position','ca','pa',...Scout.groups.Hidden,...Scout.groups.Personality,...Scout.groups.Feet],
@@ -328,7 +328,7 @@ async function loadPlayers(fresh){
     if(db&&starKey!==key){compare=[];beforeList=null;}
     db=next;dayOverride=override;starKey=key;stars=new Set(getPref(key,[]).filter(id=>db.idx.has(id)));
     compare=compare.filter(id=>db.idx.has(id));
-    if($('#dialog').open)$('#dialog').close();
+    // Never dismiss a draft search while the game refreshes.
     changed=false;
     suggestionLists();renderFilters();run();
     if(fresh){notice('');toast('Read '+pretty(db.players.length)+' players from FM27');}

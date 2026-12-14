@@ -117,7 +117,13 @@ internal static class Live
                 writer.WriteEndObject();
                 writer.Flush();
             }
-            File.Move(temp, Database, true);
+            // A short-lived file lock must not discard a completed read.
+            for (int attempt = 0; ; attempt++)
+            {
+                try { File.Move(temp, Database, true); break; }
+                catch (Exception e) when (attempt < 10 && (e is IOException or UnauthorizedAccessException))
+                { Thread.Sleep(200); }
+            }
             Report(new { count = ordered.Length, progress = 100 });
             return 0;
         }
