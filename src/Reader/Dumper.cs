@@ -5,9 +5,6 @@ namespace FMSuperScout;
 internal static class Dumper
 {
 
-    private static readonly string OutDir =
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FMSuperScout");
-
     // Diagnose-data (histogram van alle voorkomende class-offsets, gezet tijdens de scan).
     internal static Dictionary<int, long> AllOffHist = new();
     internal static long VtGp;
@@ -43,9 +40,6 @@ internal static class Dumper
     // alloceren liet de LOH groeien — zie de toelichting bij MemScan._gpPool.
     private static readonly byte[][] BufPool = new byte[8][];
 
-    // Leesbron van de laatste scan ("live" / "snapshot…") — gaat mee in diagnostics.
-    internal static string ScanMode = "live";
-
     // Thread-lokale verzameling voor de parallelle scan: elke worker vult zijn eigen
     // buffer + collecties zonder locks; aan het eind mergen we ze samen.
     private sealed class ScanLocal
@@ -62,120 +56,19 @@ internal static class Dumper
         public long Candidates, VtGp, Women;
     }
 
-    // Statusbestand dat de web-app pollt (betrouwbare F9-feedback, ook zonder console).
-    // progress (0..1) is échte scanvoortgang: gescande bytes / totaal; de app toont er
-    // een voortgangsbalk mee. Invariant-cultuur: JSON eist een punt als decimaalteken.
-    private static void WriteStatus(string state, int players, int staff, string error = null, double progress = -1)
-    {
-        try
-        {
-            Directory.CreateDirectory(OutDir);
-            string errField = error == null ? "" : $",\"error\":\"{JsonEscape(error)}\"";
-            string progField = progress < 0 ? "" :
-                ",\"progress\":" + System.Math.Clamp(progress, 0, 1).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture);
-            // tmp + move: WriteAllText trunceert ter plekke, waardoor de app een half
-            // statusbestand kon lezen (één gemiste poll-tick). Move op zelfde volume is atomair.
-            string sf = Path.Combine(OutDir, "status.json");
-            File.WriteAllText(sf + ".tmp",
-                $"{{\"state\":\"{state}\",\"players\":{players},\"staff\":{staff},\"at\":\"{DateTime.Now:s}\"{progField}{errField}}}");
-            File.Move(sf + ".tmp", sf, true);
-        }
-        catch { }
-    }
-
-    // Foutstatus wegschrijven zodat de web-app niet eeuwig op "scanning" blijft hangen.
-    public static void WriteError(string message) => WriteStatus("error", 0, 0, message);
-
-    // Database-keuze: 0 = mannen, 1 = vrouwen, 2 = beide (Instellingen → scan-config.json).
-    private static int ScanDb;
-
-    // De lopende scan; TryStartDump geeft via ReleaseScan() de geheugen-momentopname vrij
-    // zodra de dump klaar of gesneuveld is. Eén tegelijk, bewaakt door _dumpBusy.
-    private static MemScan CurrentScan;
-    internal static void ReleaseScan()
-    {
-        var m = CurrentScan; CurrentScan = null;
-        m?.ReleaseSnapshot();
-    }
-
-    // Ook overige control-chars (< 0x20) neutraliseren: een exceptionmelding met zo'n teken
-    // maakte anders ongeldige status.json op precies het moment dat er een fout te tonen was.
-    private static string JsonEscape(string s)
-    {
-        s = (s ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"");
-        return new string(s.Select(c => c < ' ' ? ' ' : c).ToArray());
-    }
+    // FM Gomez consumes validated player records directly. Never write game memory.
+    internal static Action<double> Progress = _ => { };
+    private const int ScanDb = 2;
 
     // 0xFFFFFFFF is FM's "niet ingesteld"-sentinel → onbekend (-1). Anders de waarde.
     private static long Money(uint v) => v == 0xFFFFFFFF ? -1 : v;
     // Marktwaarde-veld (pl+0x234): naast 0xFFFFFFFF gebruikt FM 300.000.000 als "niet vastgelegd".
     private static long MoneyVal(uint v) => (v == 0xFFFFFFFF || v == 300_000_000u) ? -1 : v;
-    // JSON: negatief (onbekend) → null, anders getal.
-    private static void Money(JsonWriter j, string key, long v) { if (v < 0) j.Null4(key); else j.Prop(key, v); }
-
-    private enum DumpResult { Done, RetryWithSnapshot }
-
-    /// <summary>
-    /// Dump met een procesoverstijgende vergrendeling: de BepInEx-plugin (in fm.exe) en de
-    /// externe scanner reageren allebei op F9 en request.flag en schrijven naar dezelfde
-    /// bestanden. Wie de mutex niet krijgt, slaat over (false) — er loopt al een dump.
-    /// </summary>
-    private static readonly object LocalGate = new();
-
-    public static bool TryDump(GameProcess game)
-    {
-        Mutex gate;
-        try { gate = new Mutex(false, @"Local\FMSuperScout-dump"); }
-        catch (UnauthorizedAccessException) { return false; }   // aangemaakt door een elevated dump die nu loopt
-        catch (PlatformNotSupportedException)
-        {
-            // NativeAOT op macOS kent geen benoemde mutexen. Daar scant alleen de module in
-            // FM zelf, dus een slot binnen het proces volstaat.
-            if (!Monitor.TryEnter(LocalGate)) return false;
-            try { DumpAll(game); }
-            finally { Monitor.Exit(LocalGate); }
-            return true;
-        }
-        using var _ = gate;
-        bool owned;
-        try { owned = gate.WaitOne(0); }
-        catch (AbandonedMutexException) { owned = true; }   // vorige houder gecrasht: wij nemen over
-        if (!owned) return false;
-        try { DumpAll(game); }
-        finally { gate.ReleaseMutex(); }
-        return true;
-    }
-
-    // Scanstrategie: eerst live (snel, geen extra geheugendruk — zoals t/m 1.4.0). Alleen
-    // als de live scan >10% van de regio's niet kon lezen volgt automatisch één herkansing
-    // met een bevroren geheugen-momentopname (VA-kloon). Zo betaalt niemand de snapshot-
-    // kosten (commit-geheugen, tragere game tijdens de scan) tenzij het aantoonbaar nodig is.
-    public static void DumpAll(GameProcess game)
-    {
-        if (DumpCore(game, useSnapshot: false) == DumpResult.RetryWithSnapshot)
-        {
-            ReleaseScan();
-            Host.Info("Herkansing: scan opnieuw vanuit een bevroren geheugen-momentopname (VA-kloon)…");
-            DumpCore(game, useSnapshot: true);
-        }
-    }
-
-    private static DumpResult DumpCore(GameProcess game, bool useSnapshot)
+    internal static ICollection<Person> ReadPlayers(GameProcess game)
     {
         var sw = Stopwatch.StartNew();
         Host.Info("FMSuperScout: geheugen scannen…");
-        Directory.CreateDirectory(OutDir);
-        // Database-keuze (Instellingen in de app → scan-config.json): mannen, vrouwen of
-        // beide. Per scan gelezen, dus een omgezette keuze geldt vanaf de eerstvolgende
-        // F9. Standaard mannen, zodat bestaande saves compact blijven.
-        try
-        {
-            string cfg = File.ReadAllText(Path.Combine(OutDir, "scan-config.json"));
-            ScanDb = cfg.Contains("\"db\":\"women\"") ? 1
-                   : cfg.Contains("\"db\":\"both\"") || cfg.Contains("\"includeWomen\":true") ? 2 : 0;
-        }
-        catch { ScanDb = 0; }
-        WriteStatus("scanning", 0, 0);
+        Progress(0.02);
         // Alle dump-specifieke statische staat resetten: mislukt de detectie in déze save,
         // dan mogen badge, Mijn club-filter en historie niet stilletjes op de vorige
         // carrière blijven draaien.
@@ -218,41 +111,19 @@ internal static class Dumper
                 MemScan.RegisterOwnBuffer(BufPool[t]);
             }
 
-        var mem = new MemScan(game, useSnapshot);
-        // Bijgehouden zodat TryStartDump's finally de VA-kloon op élk pad vrijgeeft
-        // (ook bij een exception mid-scan) — zolang de kloon leeft, kost elke door FM
-        // gewijzigde pagina een copy-on-write-kopie.
-        CurrentScan = mem;
-        if (useSnapshot)
-        {
-            PhaseLog.Add($"snapshot maken: {mem.SnapshotMs} ms");
-            Host.Info(mem.Snapshotted
-                ? $"Scan leest uit een bevroren geheugen-momentopname (VA-kloon, opname {mem.SnapshotMs} ms)."
-                : $"Snapshot niet beschikbaar ({mem.SnapshotError ?? "onbekend"}) — herkansing leest opnieuw live geheugen.");
-        }
-        ScanMode = !useSnapshot ? "live"
-            : mem.Snapshotted ? "snapshot (VA-kloon), herkansing"
-            : $"live, herkansing (snapshot mislukt: {mem.SnapshotError ?? "onbekend"})";
+        var mem = new MemScan(game);
         if (mem.ImageNote != null) Host.Warn(mem.ImageNote);
         Phase("MemScan-ctor (image-reads)");
         if (mem.GaBase == 0)
         {
-            Host.Error("GameAssembly.dll niet gevonden — kan niet dumpen.");
-            WriteError("GameAssembly.dll not found. Is Football Manager fully loaded?");
-            return DumpResult.Done;
+            throw new InvalidOperationException("Wait for Football Manager 27 to finish loading, then refresh.");
         }
         Host.Info($"Scanregio's: {mem.ScanRegions.Count}, GameAssembly {mem.GaBase:X}-{mem.GaEnd:X}, " +
                            $"game_plugin {mem.GpBase:X}-{mem.GpEnd:X}");
         DetectGameVersion(mem);
         if (mem.GpBase == 0)
         {
-            // game_plugin.dll (de native database) laadt pas ná de BepInEx-chainloader, tijdens
-            // het opstarten van FM. Een dump in dat venster is gegarandeerd leeg — vroeger
-            // schreef die een lege dump.json over de goede heen (issue #7). Nu: afbreken,
-            // bestaande dump met rust laten.
-            Host.Error("game_plugin.dll niet geladen — dump afgebroken, bestaande dump.json blijft staan.");
-            WriteError("Football Manager is still starting up (game database not loaded yet). Load your save, then try again.");
-            return DumpResult.Done;
+            throw new InvalidOperationException("Load your FM27 career before refreshing.");
         }
 
         var players = new Dictionary<uint, Person>();
@@ -381,6 +252,7 @@ internal static class Dumper
                                 ushort ca = mem.U16(basePtr + F.NPLO_CA);
                                 ushort pa = mem.U16(basePtr + F.NPLO_PA);
                                 bool human = cls.Kind == ObjKind.HumanManager;
+                                if (!human) continue; // Players and human managers only.
                                 if (ca < 1 || ca > 200 || pa < 1 || pa > 200)
                                 {
                                     // Een op naam herkende manager (Mac) telt ook zonder leesbaar
@@ -414,7 +286,7 @@ internal static class Dumper
                         long now = sw.ElapsedMilliseconds;
                         if (now - Interlocked.Read(ref lastProgMs) >= 500 && totalBytes > 0 && Monitor.TryEnter(progLock))
                         {
-                            try { lastProgMs = now; WriteStatus("scanning", 0, 0, null, 0.85 * done / totalBytes); }
+                            try { lastProgMs = now; Progress(0.05 + 0.75 * done / totalBytes); }
                             finally { Monitor.Exit(progLock); }
                         }
                     }
@@ -452,19 +324,13 @@ internal static class Dumper
         double unreadFrac = totalBytes > 0 ? (double)Interlocked.Read(ref unreadBytes) / totalBytes : 0;
         if (unreadFrac > 0)
             Host.Info($"Onleesbaar tijdens scan: {unreadFrac:P1} van {totalBytes / MB:N0} MB.");
-        // Live poging miste te veel? Direct herkansen met een bevroren momentopname, vóórdat
-        // we tijd steken in koppeling en wegschrijven. De snapshot leest ook pagina's die FM
-        // ondertussen vrijgeeft/herschrijft, dus dit vangt scans tijdens simulatie/laden af.
-        if (!useSnapshot && unreadFrac > 0.10)
-        {
-            Host.Warn($"{(int)System.Math.Round(unreadFrac * 100)}% van de scanregio's was live onleesbaar — herkansing met snapshot volgt.");
-            return DumpResult.RetryWithSnapshot;
-        }
+        if (unreadFrac > 0.10)
+            throw new InvalidOperationException("Some FM27 data could not be read. Pause the game, wait for processing to finish and refresh.");
         Host.Info($"vtables in game_plugin: {vtGp:N0} van {candidates:N0} kandidaten · database: " +
             (ScanDb == 2 ? "beide (niets overgeslagen)" : ScanDb == 1 ? $"vrouwen ({women:N0} mannen overgeslagen)" : $"mannen ({women:N0} vrouwen overgeslagen)"));
         Dumper.AllOffHist = allOffHist;
         Dumper.VtGp = vtGp;
-        WriteStatus("scanning", players.Count, staff.Count, null, 0.87);
+        Progress(0.81);
 
         // ---- Squad-gebaseerde clubkoppeling (authoritatief) ----
         // Loop clubs → teams → spelerslijst. Elke speler krijgt de club van zijn selectie.
@@ -587,6 +453,7 @@ internal static class Dumper
 
         Dumper.LinkedViaSquad = squadClub.Count;
 
+        Progress(0.85);
         ScanAgreedTransfers(mem, players, personToUid, clubObjs.Concat(clubAddrs), mem.ScanRegions.Where(r => r.size >= 0x60).ToList(), maxDop);
         Phase("transferakkoorden");
         Dumper.ClubCount = clubObjs.Count;
@@ -635,74 +502,17 @@ internal static class Dumper
         GameYear = youngestCohort > 0 ? youngestCohort + 16 : DateTime.Now.Year;
         Host.Info($"Afgeleid seizoensjaar: {GameYear} (jongste cohort {youngestCohort})");
 
-        // ---- Exacte in-game datum (best effort) ----
-        // Zoek in de statics/code van game_plugin naar u32's die exact een FM-datum coderen
-        // rond het afgeleide seizoensjaar. De echte "vandaag" staat daar doorgaans in meerdere
-        // globals tegelijk; een toevallige constante vrijwel nooit. Daarom eisen we ≥2 hits op
-        // exact dezelfde waarde en geven we voorrang aan het cohort-jaar. Vinden we niets
-        // betrouwbaars, dan blijft de oude fallback (systeemmaand/-dag) gewoon staan.
-        FindGameDate(mem, players.Values, staff.Values);
+        GameDate = Gomez.GameClock.Read(mem);
+        if (GameDate.HasValue) GameYear = GameDate.Value.Year;
         Phase("koppeling + datum + seizoensjaar");
 
-        // ---- Speler/staf-ontdubbeling ----
-        // Elke Person draagt náást speler-data ook een non-player/coaching-facet (class-offset
-        // 0x100). Daardoor werd vrijwel elke speler óók via die facet opgepikt en als "staf"
-        // dubbel geteld: totaal ≈ 2× de database. Echte staf (coaches, scouts, fysio's) heeft
-        // geen speler-facet en blijft dus staan. We meten eerst de overlap (diagnose) en
-        // verwijderen dan alle uids uit de staflijst die al een speler zijn. Speler-coaches
-        // (offset 0x380) tellen al als speler, dus die verdwijnen niet uit beeld.
-        DiagStaffRaw = staff.Count;
-        var staffAlsoPlayer = staff.Keys.Where(uid => players.ContainsKey(uid)).ToList();
-        DiagStaffAlsoPlayer = staffAlsoPlayer.Count;
-        foreach (var uid in staffAlsoPlayer) staff.Remove(uid);
-        Host.Info($"Speler/staf-ontdubbeling: staf ruw {DiagStaffRaw}, ook speler {DiagStaffAlsoPlayer}, netto staf {staff.Count}.");
-
-        Host.Info($"Gevonden: {players.Count} spelers, {staff.Count} staf " +
-                           $"({candidates:N0} kandidaten, {sw.ElapsedMilliseconds} ms). JSON schrijven…");
-
-        // Vangnet: een geladen save heeft altijd spelers. 0 spelers én 0 staf betekent dat de
-        // scan zelf faalde (save niet geladen, of offsets verschoven na een FM-patch). Zo'n
-        // lege dump mag nooit een bestaande, goede dump.json overschrijven. Diag wél schrijven:
-        // die is juist nu nodig voor een probleemrapport.
-        if (players.Count == 0 && staff.Count == 0)
-        {
-            WriteDiag(mem, players, staff, offsetHist, candidates, sw.ElapsedMilliseconds);
-            Host.Error("0 spelers en 0 staf gevonden — dump niet weggeschreven, bestaande dump.json blijft staan.");
-            WriteError("The scan found no players. Is your save fully loaded? If it is, FMSuperScout may need an update for this FM version.");
-            return DumpResult.Done;
-        }
-        // Tweede vangnet: was ook ná de herkansing een flink deel onleesbaar, dan is dit
-        // resultaat vrijwel zeker uitgedund en mag het een bestaande, goede dump niet
-        // vervangen. Zonder bestaande dump: wél schrijven (iets > niets), met logregel.
-        // De melding benoemt geheugendruk expliciet: dit pad wordt in de praktijk bereikt
-        // op machines waar Windows krap zit (snapshot faalt daar ook, bv. Win32 1450).
-        if (unreadFrac > 0.10)
-        {
-            int pct = (int)System.Math.Round(unreadFrac * 100);
-            Host.Warn($"{pct}% van de scanregio's was onleesbaar ({players.Count} spelers gevonden).");
-            if (File.Exists(Path.Combine(OutDir, "dump.json")))
-            {
-                WriteDiag(mem, players, staff, offsetHist, candidates, sw.ElapsedMilliseconds);
-                Host.Error("Dump niet weggeschreven — bestaande dump.json blijft staan. Probeer opnieuw met volledig geladen save.");
-                WriteError($"The scan could not read {pct}% of FM's memory, even after a retry with a frozen snapshot. " +
-                           "Windows is probably low on memory: close other apps, make sure the page file is not capped, or reboot. " +
-                           "Your existing data was kept.");
-                return DumpResult.Done;
-            }
-        }
-        WriteStatus("scanning", players.Count, staff.Count, null, 0.90);
-
-        WriteJson(players.Values, staff.Values);
-        Phase("JSON schrijven");
-        WriteDiag(mem, players, staff, offsetHist, candidates, sw.ElapsedMilliseconds);
-
-        Host.Info($"Klaar in {sw.ElapsedMilliseconds} ms. Bestand in {OutDir}. " +
-                           "Open de FMSuperScout web-app en klik Verversen.");
-        WriteStatus("done", players.Count, staff.Count);   // web-app-banner leest dit
-        return DumpResult.Done;
+        Progress(0.90);
+        if (players.Count == 0)
+            throw new InvalidOperationException("No players found. Load a career in FM27 and refresh. A new FM update may also require a reader update.");
+        return players.Values;
     }
 
-    // ---------- speler ----------
+    public static readonly (string key, int off)[] SkillFields = Fields.PlayerAttrs.Concat(Fields.PlayerHiddenAttrs).ToArray();
     private static Person ReadPlayer(MemScan m, ulong person, ulong pl, ulong db, uint uid, ushort ca, ushort pa)
     {
         var e = new Person { Uid = uid, Ca = ca, Pa = pa, IsPlayer = true };
@@ -711,36 +521,29 @@ internal static class Dumper
         e.Age = AgeFrom(e.BirthYear, e.BirthDoy);
         e.Nat = ReadNation(m, person);
         e.NatId = ReadNationId(m, person);
+        // Additional FM27 data fields documented in barak14/fm-editor docs/fm27/memory-layout.md.
+        e.Caps = m.U16(person + 0x134);
+        e.Goals = m.U16(person + 0x136);
         e.Height = m.U16(pl + F.PLAO_HEIGHT);
         if (e.Height is < 140 or > 220) e.Height = 0;
 
-        // attributen (÷5)
-        foreach (var (key, off) in Fields.PlayerAttrs)
-            e.Attrs[key] = Attr(m, pl + (ulong)F.PLAO_ATTRS + (ulong)off);
-        foreach (var (key, off) in Fields.PlayerHiddenAttrs)
-            e.Attrs[key] = Attr(m, pl + (ulong)F.PLAO_ATTRS + (ulong)off);
-
-        int lf = Attr(m, pl + (ulong)F.PLAO_ATTRS + Fields.FOOT_LEFT);
-        int rf = Attr(m, pl + (ulong)F.PLAO_ATTRS + Fields.FOOT_RIGHT);
-        e.Foot = (rf >= 14 && lf >= 14) ? "Beide" : (rf >= lf ? "Rechts" : "Links");
-
-        // posities
-        var pos = new List<(string k, int v)>();
-        foreach (var (key, off) in Fields.Positions)
+        // Positions and attributes are contiguous. Read once per player to avoid
+        // 69 additional round trips, and keep ratings in schema order.
+        var packed = new byte[70];
+        if (m.ReadBlock(pl + F.PLAO_POSITIONS, packed, packed.Length))
         {
-            int v = m.U8(pl + (ulong)F.PLAO_POSITIONS + (ulong)off);
-            if (v >= 1) pos.Add((key, v));
+            var start = (int)(F.PLAO_ATTRS - F.PLAO_POSITIONS);
+            int Rating(int offset) => Math.Clamp((packed[start + offset] + 2) / 5, 0, 20);
+            for (int i = 0; i < SkillFields.Length; i++)
+                e.Attrs[i] = Rating(SkillFields[i].off);
+            e.LeftFoot = Rating(Fields.FOOT_LEFT);
+            e.RightFoot = Rating(Fields.FOOT_RIGHT);
+            for (int i = 0; i < Fields.Positions.Length; i++)
+            {
+                int level = packed[Fields.Positions[i].off];
+                e.Suitability[i] = level <= 20 ? level : 0;
+            }
         }
-        // Twee lijsten (issue #23): PosArr = natuurlijk + bedreven (15+, zoals FM's eigen
-        // positiekolom), hoogste eerst — voor de kolom, het positiefilter en rollen. PosNat =
-        // alleen (bijna) natuurlijk (≥ top-2) — voor wat de hoofdrol van een speler moet
-        // kennen: keepersweging, potentieprojectie en selectie-analyse.
-        int top = pos.Count > 0 ? pos.Max(x => x.v) : 0;
-        var ranked = pos.OrderByDescending(x => x.v).ToList();
-        e.PosNat = ranked.Where(x => x.v >= System.Math.Max(15, top - 2)).Select(x => x.k).ToList();
-        if (e.PosNat.Count == 0 && ranked.Count > 0) e.PosNat = ranked.Take(1).Select(x => x.k).ToList();
-        e.PosArr = ranked.Where(x => x.v >= 15).Select(x => x.k).ToList();
-        if (e.PosArr.Count == 0) e.PosArr = e.PosNat;
 
         // Marktwaarde: 0x234 is FM's echte transferwaarde (geverifieerd via offset-discovery
         // tegen in-game bedragen); 0x238 is de vraagprijs (meestal niet ingesteld).
@@ -750,6 +553,10 @@ internal static class Dumper
         if (con != 0)
         {
             e.Wage = Money(m.U32(con + F.CON_WEEKLY_WAGE));
+            e.ContractType = m.U8(con + 0xC3);
+            e.PlayingTime = m.U8(con + 0x54);
+            e.Shirt = m.U8(con + F.CON_SQUAD_NUMBER);
+            e.Signed = FmDateIso(m.U32(con + 0x44));
             e.Expires = FmDateIso(m.U32(con + F.CON_EXPIRY));
             byte flags = m.U8(con + F.CON_STATUS_FLAGS);
             e.Listed = (flags & (1 << 0)) != 0 || (flags & (1 << 3)) != 0; // Listed / by request
@@ -794,6 +601,7 @@ internal static class Dumper
         e.Nat = ReadNation(m, person);
         e.NatId = ReadNationId(m, person);
 
+        e.StaffAttrs = new();
         foreach (var (key, off) in Fields.StaffAttrs)
             e.StaffAttrs[key] = Fields.StaffAttrsRaw.Contains(key)
                 ? ClampAttr(m.U8(st + (ulong)F.NPLO_ATTRS + (ulong)off))
@@ -1167,335 +975,6 @@ internal static class Dumper
         catch (Exception e) { Host.Warn("Versiedetectie mislukt: " + e.Message); }
     }
 
-    // In-game datum: gelezen van het schema-object van MIJN team ([team+0xA0]+0x94, of +0x18) =
-    // de eerstvolgende wedstrijddatum. Op wedstrijddagen is dat exact "vandaag"; tussen duels
-    // (winter-/zomerstop) loopt het tot ~2 weken achter. BEKENDE BEPERKING (15-07): de échte
-    // wereldklok wordt niet als leesbaar FM-datum-u32 op team-/schema-/competitie-/club-objecten
-    // opgeslagen (discovery over 9.800 teams gaf nergens een gedeelde "vandaag"); hij leeft
-    // vermoedelijk als C#-DateTime in GameAssembly of op een globaal wereld-object. Bewust niet
-    // verder achterna gejaagd — de impact is cosmetisch (leeftijd verandert alleen op verjaardag).
-    // Rechtstreeks gelezen (team via manager-keten); teamstemmen (DateVotes) als kruischeck.
-    // Lukt het niet, dan blijft de afgeleide datum (seizoensjaar + systeemmaand/-dag) staan.
-    private static void FindGameDate(MemScan mem, IEnumerable<Person> players, IEnumerable<Person> staff)
-    {
-        GameDate = null;
-        try
-        {
-            uint pin = 0;
-            if (DiagMyTeam != 0)
-            {
-                ulong sch = mem.Ptr(DiagMyTeam + (ulong)F.TEAM_SCHEDULE);
-                if (sch != 0)
-                    foreach (int so in new[] { F.SCHED_NEXT_MATCH, F.SCHED_NEXT_MATCH_ALT })
-                    {
-                        var (y, d) = DecodeFmDate(mem.U32(sch + (ulong)so));
-                        if (y >= GameYear - 1 && y <= GameYear + 1) { pin = ((uint)y << 16) | (uint)d; break; }
-                    }
-            }
-            if (pin != 0)
-            {
-                var (year, doy) = DecodeFmDate(pin);
-                GameDate = new DateTime(year, 1, 1).AddDays(doy - 1);
-                GameYear = year;
-                foreach (var p in players.Concat(staff))
-                    if (p.BirthYear > 0) p.Age = AgeAt(p.BirthYear, p.BirthDoy, GameDate.Value);
-                Host.Info($"In-game datum via team-schema: {GameDate.Value:yyyy-MM-dd} (kruischeck {DateVotes.GetValueOrDefault(pin)} teamstemmen)");
-            }
-            else Host.Info("In-game datum: team-schema niet leesbaar — bron blijft 'derived'.");
-        }
-        catch (Exception e) { Host.Warn("Datum-bepaling mislukt: " + e.Message); }
-    }
-
-    // ---------- output ----------
-    private static void WriteJson(IEnumerable<Person> players, IEnumerable<Person> staff)
-    {
-        // Atomair: eerst naar dump.json.tmp schrijven en pas na een geslaagde Close
-        // over dump.json heen schuiven. De web-app kan dump.json op elk moment lezen;
-        // zonder dit kon een half geschreven bestand stilletjes als halve spelerslijst
-        // geladen worden (of de lezing botsen met het schrijven).
-        string path = Path.Combine(OutDir, "dump.json");
-        string tmp = path + ".tmp";
-        using var j = new JsonWriter(tmp);   // 'using': ook bij een schrijffout gaat de tmp-handle dicht
-        j.BeginObj();
-        j.Key("meta"); j.BeginObj();
-        j.Prop("generated", DateTime.Now.ToString("s"));
-        int gy = GameYear > 0 ? GameYear : DateTime.Now.Year;
-        if (GameDate is DateTime gd)
-        {
-            // Exacte in-game datum uit het geheugen gevonden.
-            j.Prop("gameDate", gd.ToString("yyyy-MM-dd"));
-            j.Prop("gameDateSource", "memory");
-        }
-        else
-        {
-            // Fallback: afgeleid seizoensjaar met de systeemmaand/-dag (jaar is het betrouwbare deel).
-            j.Prop("gameDate", $"{gy:D4}-{DateTime.Now:MM-dd}");
-            j.Prop("gameDateSource", "derived");
-        }
-        j.Prop("gameYear", gy);
-        j.Prop("pluginVersion", Host.Version);
-        j.Prop("host", Host.Kind);   // "plugin" (BepInEx, in fm.exe) of "scanner" (extern)
-        j.Prop("game", F.Game);
-        j.Prop("gameVersion", GameVersion);
-        j.Prop("supportedVersion", F.SupportedVersion);
-        j.Prop("versionOk", VersionOk);
-        j.Prop("manager", ManagerName);
-        j.Prop("myClub", MyClub);
-        j.Prop("myClubRep", MyClubRep);
-        if (HumanManagers.Count > 1)
-        {
-            j.Key("managers"); j.BeginArr();
-            foreach (var (name, club, rep) in HumanManagers)
-            { j.BeginObj(); j.Prop("name", name); j.Prop("club", club); j.Prop("clubRep", rep); j.EndObj(); }
-            j.EndArr();
-        }
-        j.Prop("currency", "GBP");
-        j.Prop("source", $"FMSuperScout {Host.Kind} v{Host.Version}");
-        j.EndObj();
-
-        // Voortgang 0.90→1.0 tijdens het wegschrijven (laatste ~10% van de doorlooptijd).
-        int total = 0, written = 0;
-        if (players is ICollection<Person> pc) total += pc.Count;
-        if (staff is ICollection<Person> sc) total += sc.Count;
-
-        int pcnt = players is ICollection<Person> pc2 ? pc2.Count : 0;
-        int scnt = staff is ICollection<Person> sc2 ? sc2.Count : 0;
-        j.Key("players"); j.BeginArr();
-        foreach (var p in players) { WritePerson(j, p, true); WriteJsonProgress(++written, total, pcnt, scnt); }
-        j.EndArr();
-
-        j.Key("staff"); j.BeginArr();
-        foreach (var p in staff) { WritePerson(j, p, false); WriteJsonProgress(++written, total, pcnt, scnt); }
-        j.EndArr();
-        j.EndObj();
-        j.Close();
-        ReplaceWithRetry(tmp, path);
-    }
-
-    // File.Move over een bestaand dump.json faalt op Windows met "Access to the path is
-    // denied." zolang een ander proces het doelbestand open heeft: de app die de vorige dump
-    // (100+ MB) nog naar de browser streamt, of een virusscanner die het verse tmp-bestand
-    // controleert (issue #38). Beide zijn tijdelijk: ca. 15 s opnieuw proberen met oplopende
-    // pauzes. Daarna een melding die zegt wat er aan de hand is in plaats van alleen de
-    // Windows-tekst.
-    private static void ReplaceWithRetry(string src, string dst)
-    {
-        const int attempts = 12;
-        for (int i = 1; ; i++)
-        {
-            try { File.Move(src, dst, true); return; }
-            catch (Exception e) when ((e is UnauthorizedAccessException || e is IOException) && i < attempts)
-            {
-                if (i == 1) Host.Warn($"{Path.GetFileName(dst)} is in gebruik ({e.Message}); opnieuw proberen…");
-                Thread.Sleep(Math.Min(250 * i, 2000));
-            }
-            catch (Exception e) when (e is UnauthorizedAccessException || e is IOException)
-            {
-                throw new IOException(
-                    $"Could not replace {Path.GetFileName(dst)} in {Path.GetDirectoryName(dst)}: {e.Message} " +
-                    "Another program keeps the file open (antivirus, a backup/sync tool, or a second FMSuperScout window). " +
-                    "Close it or add an exception for this folder, then try again.", e);
-            }
-        }
-    }
-
-    // Met de echte aantallen: de eerdere 0,0 liet de tellers in status.json terugflappen
-    // naar nul tijdens de schrijffase.
-    private static void WriteJsonProgress(int written, int total, int players, int staff)
-    {
-        if (total > 0 && written % 8192 == 0)
-            WriteStatus("scanning", players, staff, null, 0.90 + 0.10 * written / total);
-    }
-
-    private static void WritePerson(JsonWriter j, Person p, bool isPlayer)
-    {
-        j.BeginObj();
-        j.Prop("id", p.Uid);
-        j.Prop("name", p.Name ?? "?");
-        j.Prop("age", p.Age);
-        if (p.BirthYear > 0) { j.Prop("dob", $"{p.BirthYear:D4}"); j.Prop("birthYear", p.BirthYear); j.Prop("birthDoy", p.BirthDoy); }
-        j.Key("nat"); j.BeginArr(); foreach (var n in p.Nat) j.Val(n); j.EndArr();
-        if (p.NatId != 0) j.Prop("natId", p.NatId);
-        j.Prop("club", p.Club);
-        // Moederclub alleen emitten als die afwijkt van de huidige club (= huurrelatie); scheelt ruis.
-        if (isPlayer && p.OwnerClub != null && p.OwnerClub != p.Club)
-        {
-            j.Prop("ownerClub", p.OwnerClub);
-            if (p.OwnerTeamType >= 0) j.Prop("ownerTeamType", p.OwnerTeamType);   // elftal bij de moederclub
-        }
-        j.Prop("div", p.Div);
-        // Gender alleen emitten als vrouw (bij "vrouwenvoetbal meenemen"); mannen blijven veld-loos.
-        if (p.Gender == 1) j.Prop("gender", 1);
-        j.Prop("ca", p.Ca);
-        j.Prop("pa", p.Pa);
-        Money(j, "wage", p.Wage);
-        j.Prop("expires", p.Expires);
-        if (isPlayer)
-        {
-            j.Prop("pos", string.Join(", ", p.PosArr));
-            j.Key("posArr"); j.BeginArr(); foreach (var x in p.PosArr) j.Val(x); j.EndArr();
-            // Alleen als het afwijkt: de meeste spelers hebben geen bedreven nevenpositie.
-            if (p.PosNat.Count != p.PosArr.Count)
-            { j.Key("posNat"); j.BeginArr(); foreach (var x in p.PosNat) j.Val(x); j.EndArr(); }
-            if (p.TeamType >= 0) j.Prop("teamType", p.TeamType);   // 0=1e, ~3=reserves, ≥10=jeugd
-            j.Prop("foot", p.Foot);
-            if (p.Height > 0) j.Prop("height", p.Height);
-            Money(j, "value", p.Value);
-            // Vraagprijs = waardeveld. Een los opgeslagen "echte vraagprijs" bestaat niet:
-            // FM berekent de geëiste som per onderhandeling (koper-afhankelijk). De enige
-            // gematerialiseerde vraagprijs (club zet expliciet een prijs bij Listed) landt
-            // exact in dit waardeveld (ijking 14-07, 4/4 ±1%). Rest: app-model + clausules.
-            Money(j, "askingPrice", p.Value);
-            j.Null4("wageDemand");
-            j.Prop("listed", p.Listed);
-            j.Prop("loanListed", p.LoanListed);
-            if (p.TransferTo != null) { j.Prop("transferTo", p.TransferTo); if (p.TransferDate != null) j.Prop("transferDate", p.TransferDate); }
-            j.Prop("notForSale", p.NotForSale);
-            j.Prop("setForRelease", p.SetForRelease);
-            j.Prop("clubRep", p.ClubRep);
-            j.Prop("worldRep", p.WorldRep);
-            j.Prop("ambition", p.Ambition);
-            j.Prop("loyalty", p.Loyalty);
-            j.Prop("professionalism", p.Professionalism);
-            j.Prop("adaptability", p.Adaptability);
-            j.Prop("pressure", p.Pressure);
-            j.Prop("sportsmanship", p.Sportsmanship);
-            j.Prop("temperament", p.Temperament);
-            j.Prop("controversy", p.Controversy);
-            j.Key("attrs"); j.BeginObj();
-            foreach (var kv in p.Attrs) { j.Key(kv.Key); j.Val((long)kv.Value); }
-            j.EndObj();
-        }
-        else
-        {
-            j.Prop("job", p.Job);
-            if (p.JobId > 0) j.Prop("jobId", p.JobId);   // taalonafhankelijk; app vertaalt
-            if (p.PrefJobs.Count > 0)                     // voorkeursbaan: groepsindex(en) 0..14
-            { j.Key("prefJob"); j.BeginArr(); foreach (var x in p.PrefJobs) j.Val((long)x); j.EndArr(); }
-            if (p.JobPrefs != null)                       // alle voorkeursscores per groep (1..20)
-            { j.Key("jobPrefs"); j.BeginArr(); foreach (var x in p.JobPrefs) j.Val((long)x); j.EndArr(); }
-            if (p.ClubRep > 0) j.Prop("clubRep", p.ClubRep);
-            if (p.CurRep > 0) j.Prop("curRep", p.CurRep);
-            if (p.WorldRep > 0) j.Prop("worldRep", p.WorldRep);
-            if (p.Ambition > 0)                            // persoonlijkheid (ruw 1-20)
-            {
-                j.Prop("ambition", p.Ambition); j.Prop("loyalty", p.Loyalty);
-                j.Prop("professionalism", p.Professionalism); j.Prop("adaptability", p.Adaptability);
-                j.Prop("pressure", p.Pressure); j.Prop("sportsmanship", p.Sportsmanship);
-                j.Prop("temperament", p.Temperament); j.Prop("controversy", p.Controversy);
-            }
-            j.Key("staffAttrs"); j.BeginObj();
-            foreach (var kv in p.StaffAttrs) { j.Key(kv.Key); j.Val((long)kv.Value); }
-            j.EndObj();
-        }
-        j.EndObj();
-    }
-
-    private static void WriteDiag(MemScan m, Dictionary<uint, Person> players, Dictionary<uint, Person> staff,
-        Dictionary<int, int> hist, long candidates, long ms)
-    {
-        try
-        {
-            string path = Path.Combine(OutDir, "diagnostics.txt");
-            using var w = new StreamWriter(path, false);
-            w.WriteLine($"FMSuperScout diagnostics — {DateTime.Now}");
-            var (dAvailPhys, dAvailCommit, dLoad) = MemScan.MemoryStatus();
-            w.WriteLine($"Host: {Host.Kind} v{Host.Version}  ·  game: {F.Game} (game_plugin {GameVersion ?? "?"}, gepind op {F.SupportedVersion}.x)");
-            w.WriteLine($"Scanregio's: {m.ScanRegions.Count}  ·  leesbron: {ScanMode}");
-            if (dAvailPhys != 0)   // 0 = onbekend (Mac)
-                w.WriteLine($"Geheugen (na scan): {dAvailPhys / (1024 * 1024):N0} MB fysiek vrij · {dAvailCommit / (1024 * 1024):N0} MB commit vrij · belasting {dLoad}%");
-            if (m.ImageNote != null) w.WriteLine($"Let op: {m.ImageNote}");
-            w.WriteLine($"GameAssembly.dll: {m.GaBase:X}-{m.GaEnd:X}");
-            w.WriteLine($"game_plugin.dll:  {m.GpBase:X}-{m.GpEnd:X}");
-            w.WriteLine($"Kandidaten: {candidates:N0}  (vtable in game_plugin: {VtGp:N0})");
-            w.WriteLine($"Spelers: {players.Count}  Staf: {staff.Count}  Tijd: {ms} ms");
-            w.WriteLine($"Staf ruw: {DiagStaffRaw}  ·  ook speler (verwijderd als dubbel): {DiagStaffAlsoPlayer}  ·  netto staf: {staff.Count}");
-            w.WriteLine("Fasen: " + string.Join(" · ", PhaseLog));
-            w.WriteLine();
-            // Repin-hints bij een afwijkende gameversie: welke pinnen staan er, waar zitten
-            // de pieken nu — samen met docs/repin-guide.md is dat het halve herstelwerk.
-            if (!VersionOk)
-            {
-                w.WriteLine("=== REPIN-HINTS (gameversie wijkt af van gepinde " + F.SupportedVersion + ".x) ===");
-                w.WriteLine($"Gepind: speler=0x{F.PLAYER_OFFSET:X} speler+staf=0x{F.PLAYER_STAFF_OFFSET:X} " +
-                            $"staf=0x{F.STAFF_OFFSET:X} manager=0x{F.HUMAN_MANAGER_OFFSET:X}");
-                w.WriteLine("Kandidaten nu (grootste class-pieken hieronder). Vuistregels: elke class toont");
-                w.WriteLine("als twee pieken 0x28 uit elkaar (neem de laagste van het paar); de staf-piek is");
-                w.WriteLine("groter dan de spelerpiek; manager is een mini-piek (~2). Volledige werkwijze:");
-                w.WriteLine("docs/repin-guide.md in de repo. Na het pinnen: VerifiedMinors in Fields.cs bijwerken.");
-                w.WriteLine();
-            }
-            // Health-check: de grote pieken horen speler=0x288 en staf=0x100 te zijn. Wijkt dit
-            // af na een FM-patch, dan zijn de class-offsets verschoven en moeten ze opnieuw gepind.
-            w.WriteLine("=== Klassen (Windows: class-offset meta+4) met plausibele UID, top 15 ===");
-            foreach (var kv in AllOffHist.OrderByDescending(x => x.Value).Take(15))
-                w.WriteLine($"  {m.HistLabel(kv.Key)} : {kv.Value:N0}");
-            w.WriteLine();
-            w.WriteLine("Matches per klasse (speler/staf-filter geslaagd):");
-            foreach (var kv in hist.OrderByDescending(x => x.Value))
-                w.WriteLine($"  {m.HistLabel(kv.Key)} : {kv.Value}");
-            w.WriteLine();
-            foreach (var line in m.ClassReport()) w.WriteLine(line);
-            w.WriteLine($"Mijn club: {ManagerName} · {MyClub} · reputatie={MyClubRep}");
-            w.WriteLine($"Clubs gedetecteerd: {ClubCount} · spelers via selectie gekoppeld: {LinkedViaSquad}");
-            // NB: de "memory"-datum komt uit het team-wedstrijdschema (eerstvolgende speeldag),
-            // dus hij kan enkele dagen vóórlopen op de echte in-game kalenderdag.
-            w.WriteLine($"In-game datum: {(GameDate is DateTime g2 ? g2.ToString("yyyy-MM-dd") + " (team-schema, ≈ speeldag)" : "derived")} · game-versie: {GameVersion ?? "?"}");
-            w.WriteLine();
-
-            w.WriteLine("Sample spelers (eerste 12):");
-            foreach (var p in players.Values.Take(12))
-                w.WriteLine($"  {p.Name} lft={p.Age} CA={p.Ca} PA={p.Pa} pos={string.Join("/", p.PosArr)} club={p.Club} div={p.Div} val={p.Value} exp={p.Expires}");
-            w.WriteLine();
-            w.WriteLine("Sample staf (eerste 8):");
-            foreach (var p in staff.Values.Take(8))
-                w.WriteLine($"  {p.Name} lft={p.Age} CA={p.Ca} PA={p.Pa} rol={p.Job} club={p.Club}");
-            w.WriteLine();
-
-            // Contract-statusflags: bit-histogram + huurlijst-sample, om de loan-listed-pin
-            // (bit 1) te verifiëren tegen wat FM zelf toont bij deze spelers.
-            w.WriteLine("=== Contract-statusflags (bit-histogram over spelers) ===");
-            var bitHist = new int[8];
-            foreach (var p in players.Values)
-                for (int b = 0; b < 8; b++)
-                    if ((p.StatusFlags & (1 << b)) != 0) bitHist[b]++;
-            w.WriteLine("  bit0=Listed bit1=LoanListed? bit3=ByRequest bit4=NotForSale bit5=Release");
-            for (int b = 0; b < 8; b++)
-                if (bitHist[b] > 0) w.WriteLine($"  bit{b}: {bitHist[b]:N0}");
-            w.WriteLine("Sample te huur (bit 1, eerste 8) — check deze in FM (Transferstatus: te huur?):");
-            foreach (var p in players.Values.Where(x => x.LoanListed).Take(8))
-                w.WriteLine($"  {p.Name} lft={p.Age} club={p.Club}");
-            w.WriteLine();
-
-            // Transferakkoorden (status 0x13 in de dealtabel): check een paar namen in FM.
-            w.WriteLine($"=== Transferakkoorden: {DiagDealsAgreed:N0} spelers (van {DiagDeals:N0} deal-records) ===");
-            var agreed = players.Values.Where(p => p.TransferTo != null).ToList();
-            foreach (var p in agreed.Where(p => p.Club == MyClub || p.OwnerClub == MyClub || p.TransferTo == MyClub).Concat(agreed).Distinct().Take(25))
-                w.WriteLine($"  {p.Name,-24} {p.TransferFrom} -> {p.TransferTo} per {p.TransferDate ?? "?"}  (speelt nu: {p.Club})");
-            w.WriteLine();
-
-            // Huur-overzicht: moederclub (volledig contract) ≠ huidige squad-club.
-            var loans = players.Values.Where(x => x.OwnerClub != null && x.OwnerClub != x.Club).ToList();
-            w.WriteLine($"=== Huur-overzicht: {loans.Count:N0} huurrelaties (moederclub ≠ huidige club) ===");
-            w.WriteLine($"  spelers in meer dan één clubselectie: {MultiClub.Count:N0}");
-            var ttHist = loans.GroupBy(x => x.TeamType).OrderBy(g => g.Key);
-            w.WriteLine("  per teamtype: " + string.Join(" · ", ttHist.Select(g => $"tt{g.Key}={g.Count():N0}")));
-            if (MyClub != null)
-            {
-                int inMine = loans.Count(x => x.Club == MyClub), outMine = loans.Count(x => x.OwnerClub == MyClub);
-                w.WriteLine($"  bij mijn club: {inMine} gehuurd · {outMine} verhuurd");
-            }
-            w.WriteLine("  Eerste 40:");
-            foreach (var p in loans.Take(40))
-                w.WriteLine($"    {p.Name,-24} speelt: {p.Club ?? "-"} (tt{p.TeamType})  ·  moederclub: {p.OwnerClub} (tt{p.OwnerTeamType})");
-            w.WriteLine();
-            // Dubbele selectie-hits: hier koos PickSquad de niet-moederclub. Valse positieven
-            // zouden hier zichtbaar worden (bv. een B-elftal dat als aparte club telt).
-            w.WriteLine("=== Speler in twee clubselecties (steekproef, check in FM) ===");
-            foreach (var s in MultiClubSample) w.WriteLine("  " + s);
-        }
-        catch (Exception e) { Host.Warn("Diag schrijven mislukt: " + e.Message); }
-    }
 }
 
 internal sealed class Person
@@ -1518,12 +997,13 @@ internal sealed class Person
     public ushort Ca;
     public ushort Pa;
     public int Height;
-    public string Foot;
-    public List<string> PosArr = new();   // natuurlijk + bedreven (15+), hoogste eerst
-    public List<string> PosNat = new();   // alleen (bijna) natuurlijk
+    public int LeftFoot, RightFoot;
+    public int[] Suitability = new int[Fields.Positions.Length];
     public long Value;
     public long GuideValue;
-    public long Wage;
+    public long Wage = -1;
+    public int Caps, Goals, ContractType = -1, PlayingTime = -1, Shirt;
+    public string Signed;
     public string Expires;
     public bool Listed;
     public bool LoanListed;
@@ -1547,8 +1027,8 @@ internal sealed class Person
     public ulong PersonAddr;
     public ulong PlAddr;      // player-data object (basePtr), voor de waarde-offset-diagnose
     public string Job;
-    public Dictionary<string, int> Attrs = new();
-    public Dictionary<string, int> StaffAttrs = new();
-    public List<int> PrefJobs = new();   // staf: voorkeursbaan-groep(en), zie Fields.JobPrefGroups
+    public int[] Attrs = new int[Dumper.SkillFields.Length];
+    public Dictionary<string, int> StaffAttrs;
+    public List<int> PrefJobs;   // staf: voorkeursbaan-groep(en), zie Fields.JobPrefGroups
     public byte[] JobPrefs;              // staf: alle 15 voorkeursscores (null = onbekend)
 }

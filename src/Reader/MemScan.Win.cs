@@ -19,9 +19,6 @@ internal sealed class GameProcess : IDisposable
 
     private const uint PROCESS_VM_READ = 0x0010;
     private const uint PROCESS_QUERY_INFORMATION = 0x0400;
-    private const uint PROCESS_DUP_HANDLE = 0x0040;
-    private const uint PROCESS_CREATE_PROCESS = 0x0080;   // nodig voor de VA-kloon (PssCaptureSnapshot)
-
     public nint Handle { get; }
     public Process Process { get; }
     private readonly bool _own;
@@ -37,15 +34,6 @@ internal sealed class GameProcess : IDisposable
         if (h == 0) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), $"fm.exe (pid {p.Id}) niet te openen");
         return new(h, p, true);
     }
-
-    /// <summary>
-    /// Handle met kloonrechten voor PssCaptureSnapshot — alleen bij de snapshot-herkansing
-    /// nodig, dus pas dan aangevraagd. 0 = niet gekregen. Eigen proces: de pseudo-handle.
-    /// Een extern handle sluit de aanroeper (ReleaseCloneHandle) zodra de opname klaar is.
-    /// </summary>
-    public nint OpenCloneHandle() =>
-        _own ? OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION | PROCESS_DUP_HANDLE | PROCESS_CREATE_PROCESS, false, Process.Id) : Handle;
-    public void ReleaseCloneHandle(nint h) { if (_own && h != 0) CloseHandle(h); }
 
     public void Dispose() { if (_own) CloseHandle(Handle); }
 }
@@ -111,16 +99,6 @@ internal sealed partial class MemScan
         return (0, 0, 0);
     }
 
-    // Process Snapshotting API (Win 8.1+): copy-on-write kloon van de eigen adresruimte.
-    [DllImport("kernel32.dll")]
-    private static extern uint PssCaptureSnapshot(nint processHandle, uint captureFlags, uint threadContextFlags, out nint snapshotHandle);
-    [DllImport("kernel32.dll")]
-    private static extern uint PssQuerySnapshot(nint snapshotHandle, uint informationClass, out nint buffer, uint bufferLength);
-    [DllImport("kernel32.dll")]
-    private static extern uint PssFreeSnapshot(nint processHandle, nint snapshotHandle);
-    private const uint PSS_CAPTURE_VA_CLONE = 0x00000001;
-    private const uint PSS_QUERY_VA_CLONE_INFORMATION = 1;
-
     private const uint MEM_COMMIT = 0x1000;
     private const uint MEM_PRIVATE = 0x20000;
     private const uint PAGE_READWRITE = 0x04;
@@ -128,16 +106,8 @@ internal sealed partial class MemScan
     private const uint PAGE_GUARD = 0x100;
     private const uint PAGE_NOACCESS = 0x01;
 
-    // Leesbron: standaard het live proces (snel, geen extra geheugendruk). Op verzoek een
-    // VA-kloon: bevroren copy-on-write-momentopname van de hele adresruimte. Alles wat FM
-    // daarna vrijgeeft of herschrijft blijft in de kloon leesbaar — een consistent
-    // point-in-time-beeld. De kloon kost wél commit-geheugen en vertraagt FM (elke write
-    // wordt een pagina-kopie), dus hij is een herkansing voor als live lezen faalt, geen
-    // standaardroute.
     private readonly GameProcess _game;
-    private nint _proc;
-    private nint _snap, _vaClone;
-    public bool Snapshotted { get; private set; }
+    private readonly nint _proc;
 
     // Gecachte module-images voor snelle vtable/meta-resolutie zonder syscall per kandidaat.
     private byte[] _gp;   // game_plugin.dll
@@ -153,85 +123,23 @@ internal sealed partial class MemScan
     /// <summary>Gezet als de image-cache bewust is overgeslagen (weinig vrij geheugen) — voor de log.</summary>
     public string ImageNote { get; private set; }
 
-    /// <summary>Duur van de snapshot-opname in ms (alleen relevant als erom gevraagd is).</summary>
-    public long SnapshotMs { get; private set; }
-
     /// <summary>Bovengrens voor het aantal parallelle leesthreads.</summary>
-    public const int MaxWorkers = 8;
+    public const int MaxWorkers = 4;
     /// <summary>Leesblok per worker: ReadProcessMemory is per aanroep duur, dus grote blokken.</summary>
     public const int ChunkBytes = 32 * 1024 * 1024;
 
     /// <summary>Klassen worden op Windows aan hun vorm herkend: clubs via de teamvector.</summary>
     public bool ClubsByShape => true;
 
-    public MemScan(GameProcess game, bool useSnapshot = false)
+    public MemScan(GameProcess game, bool clockOnly = false)
     {
         _game = game;
         _proc = game.Handle;
-        if (useSnapshot) TrySnapshot();   // zet _proc op de kloon; regio's en reads gaan dan uit de momentopname
+        FindModules();
+        if (clockOnly) return;
         BuildRegions();
-        FindModules();      // moduleadressen zijn identiek in de kloon
         _gp = CacheImage(ref _gpPool, GpBase, GpEnd, "game_plugin.dll");
         _ga = CacheImage(ref _gaPool, GaBase, GaEnd, "GameAssembly.dll");
-    }
-
-    /// <summary>Waarom de snapshot niet lukte (leeg = wél gelukt). Gaat mee in de log en diagnostics.</summary>
-    public string SnapshotError { get; private set; }
-
-    private void TrySnapshot()
-    {
-        var sw = Stopwatch.StartNew();
-        try
-        {
-            nint cloneRights = _game.OpenCloneHandle();
-            if (cloneRights == 0)
-            {
-                SnapshotError = $"geen kloonrechten op fm.exe (Win32 {Marshal.GetLastWin32Error()})";
-                return;
-            }
-            uint rc;
-            try { rc = PssCaptureSnapshot(cloneRights, PSS_CAPTURE_VA_CLONE, 0, out _snap); }
-            finally { _game.ReleaseCloneHandle(cloneRights); }   // de kloon zelf leeft los van dit handle
-            if (rc != 0)
-            {
-                // Win32-code meelogen: 8 = ONOUGH_MEMORY, 1455 = COMMITMENT_LIMIT, 5 = ACCESS_DENIED.
-                // Zonder deze code is een mislukte snapshot in het veld niet te diagnosticeren.
-                SnapshotError = $"PssCaptureSnapshot faalde (Win32 {rc}: {new System.ComponentModel.Win32Exception((int)rc).Message})";
-                _snap = 0;
-                return;
-            }
-            if (PssQuerySnapshot(_snap, PSS_QUERY_VA_CLONE_INFORMATION, out nint clone, (uint)IntPtr.Size) is uint qrc && (qrc != 0 || clone == 0))
-            {
-                SnapshotError = $"PssQuerySnapshot faalde (Win32 {qrc})";
-                PssFreeSnapshot(GetCurrentProcess(), _snap); _snap = 0;
-                return;
-            }
-            _vaClone = clone;
-            _proc = clone;
-            Snapshotted = true;
-        }
-        catch (System.Exception e)
-        {
-            SnapshotError = "uitzondering: " + e.Message;   // fallback: live lezen
-        }
-        finally { SnapshotMs = sw.ElapsedMilliseconds; }
-    }
-
-    /// <summary>
-    /// Kloon vrijgeven zodra de scan klaar is: zolang hij leeft kost elke pagina die FM
-    /// wijzigt een copy-on-write-kopie. Reads vallen daarna terug op het live proces,
-    /// zodat een nakomende lezer nooit tegen een dichte handle aanloopt.
-    /// </summary>
-    // NB PssFreeSnapshot: het eerste argument is het proces dat de snapshot-handle bevat —
-    // dat zijn wijzelf (scanner of plugin), niet fm.exe.
-    public void ReleaseSnapshot()
-    {
-        if (!Snapshotted) return;
-        Snapshotted = false;
-        _proc = _game.Handle;
-        try { CloseHandle(_vaClone); } catch { }
-        try { PssFreeSnapshot(GetCurrentProcess(), _snap); } catch { }
-        _vaClone = 0; _snap = 0;
     }
 
     private byte[] CacheImage(ref byte[] pool, ulong start, ulong end, string name)
