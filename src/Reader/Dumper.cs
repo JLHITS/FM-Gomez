@@ -72,7 +72,7 @@ internal static class Dumper
         // Alle dump-specifieke statische staat resetten: mislukt de detectie in déze save,
         // dan mogen badge, Mijn club-filter en historie niet stilletjes op de vorige
         // carrière blijven draaien.
-        GameDate = null;   // niet de datum van een vorige dump/save laten doorwerken in AgeFrom
+        Places = new(); GameDate = null;   // niet de datum van een vorige dump/save laten doorwerken in AgeFrom
         MyClub = null; ManagerName = null; MyClubRep = 0; HumanManagers = new();
         GameYear = 0; ClubCount = 0; LinkedViaSquad = 0; VtGp = 0;
         DiagMyTeam = 0; DateVotes = new(); AllOffHist = new();
@@ -337,7 +337,7 @@ internal static class Dumper
         // Ook: welke club heeft de human-manager als teammanager → jouw club.
         var mgrAddrs = new HashSet<ulong>();
         foreach (var mg in managers) { mgrAddrs.Add(mg.obj); mgrAddrs.Add(mg.person); }
-        var squadClub = new Dictionary<uint, (string club, int tt, int rep, string div)>();
+        var squadClub = new Dictionary<uint, (string club, int tt, int rep, string div, int divRep)>();
         MultiClub = new HashSet<uint>();
         MultiClubSample = new List<string>();
         DiagMyTeam = 0;
@@ -369,7 +369,8 @@ internal static class Dumper
                 {
                     ulong pp = mem.Ptr(pb + pi * 8);
                     if (pp == 0 || !personToUid.TryGetValue(pp, out uint puid)) continue;
-                    PickSquad(squadClub, players, puid, cname, tt, trep, CompNameOf(mem, team));
+                    var (sdiv, sdivRep) = CompOf(mem, team);
+                    PickSquad(squadClub, players, puid, cname, tt, trep, sdiv, sdivRep);
                 }
             }
         }
@@ -420,7 +421,7 @@ internal static class Dumper
                         DateVotes[norm] = DateVotes.GetValueOrDefault(norm) + 1;
                     }
                 }
-                string tdiv = CompNameOf(mem, team);
+                var (tdiv, tdivRep) = CompOf(mem, team);
                 ulong pb2 = mem.Ptr(team + F.TEAM_PLAYERS_BEGIN), pe2 = mem.Ptr(team + F.TEAM_PLAYERS_END);
                 if (pb2 == 0 || pe2 <= pb2 || (pe2 - pb2) % 8 != 0) continue;
                 long pcnt2 = (long)((pe2 - pb2) / 8);
@@ -439,7 +440,7 @@ internal static class Dumper
                             if (q != 0 && personToUid.TryGetValue(q, out puid)) { hitOff = off; break; }
                         }
                     if (hitOff == -1) continue;
-                    PickSquad(squadClub, players, puid, cname, tt, trep, tdiv);
+                    PickSquad(squadClub, players, puid, cname, tt, trep, tdiv, tdivRep);
                 }
             }
         }
@@ -449,7 +450,7 @@ internal static class Dumper
         // Koppel clubs aan spelers (squad wint; anders blijft contract-keten-fallback staan).
         foreach (var p in players.Values)
             if (squadClub.TryGetValue(p.Uid, out var sc))
-            { p.Club = sc.club; if (sc.rep > 0) p.ClubRep = sc.rep; if (sc.div != null) p.Div = sc.div; p.TeamType = sc.tt; }
+            { p.Club = sc.club; if (sc.rep > 0) p.ClubRep = sc.rep; if (sc.div != null) { p.Div = sc.div; p.DivRep = sc.divRep; } p.TeamType = sc.tt; }
 
         Dumper.LinkedViaSquad = squadClub.Count;
 
@@ -505,6 +506,9 @@ internal static class Dumper
         GameDate = Gomez.GameClock.Read(mem);
         if (GameDate.HasValue) GameYear = GameDate.Value.Year;
         Phase("koppeling + datum + seizoensjaar");
+
+        ResolveBirthplaces(mem, players.Values);
+        Phase("geboorteplaatsen");
 
         Progress(0.90);
         if (players.Count == 0)
@@ -568,8 +572,11 @@ internal static class Dumper
             e.NotForSale = (flags & (1 << 4)) != 0;
             e.SetForRelease = (flags & (1 << 5)) != 0;
         }
-        e.CurRep = m.U16(pl + F.PLAO_CUR_REP);
-        e.WorldRep = m.U16(pl + F.PLAO_WORLD_REP);
+        e.CurRep = Rep(m.U16(pl + F.PLAO_CUR_REP));
+        e.WorldRep = Rep(m.U16(pl + F.PLAO_WORLD_REP));
+        e.HomeRep = Rep(m.U16(pl + F.PLAO_HOME_REP));
+        e.FullName = ReadFullName(m, person);
+        e.CityAddr = m.Ptr(person + F.PERO_BIRTH_CITY);
         e.Ambition = ClampAttr(m.U8(person + F.PERO_AMBITION));
         e.Loyalty = ClampAttr(m.U8(person + F.PERO_LOYALTY));
         e.Professionalism = ClampAttr(m.U8(person + F.PERO_PROFESSIONALISM));
@@ -582,7 +589,7 @@ internal static class Dumper
         e.PlAddr = pl;
         e.Gender = (m.U8(db + (ulong)F.PERO_GENDER) & F.GENDER_FEMALE_BIT) != 0 ? 1 : 0;
         var (cname, crep, cdiv) = ResolveClub(m, person);
-        e.Club = cname; e.ClubRep = crep; e.Div = cdiv;
+        e.Club = cname; e.ClubRep = crep; e.Div = cdiv; e.DivRep = cdiv == null ? 0 : DivRepOf(m, person);
         // Moederclub = club uit het volledige contract (person+0xA8→team→club). Voor verhuurde
         // spelers wijkt dit af van de squad-club (waar ze nú spelen); daarmee detecteert de app
         // huur: eigenaar==mijn club & speelt elders = verhuurd; speelt bij mij & eigenaar elders
@@ -684,6 +691,46 @@ internal static class Dumper
         return string.IsNullOrEmpty(name) ? null : name;
     }
 
+    // FM's full name when the database sets one, otherwise first and second name.
+    private static string ReadFullName(MemScan m, ulong person)
+    {
+        string full = m.IndirectString(person + F.PERO_FULL_NAME);
+        if (!string.IsNullOrWhiteSpace(full) && full.Length <= 96) return full;
+        string first = m.NestedString(person + F.PERO_FIRST_NAME);
+        string second = m.NestedString(person + F.PERO_SECOND_NAME);
+        string name = string.Join(" ", new[] { first, second }.Where(s => !string.IsNullOrEmpty(s)));
+        return string.IsNullOrEmpty(name) ? null : name;
+    }
+
+    // Places of birth: city, local region and nation, shared by index. ~14k cities per career.
+    internal static List<string[]> Places = new();
+    private static void ResolveBirthplaces(MemScan m, IEnumerable<Person> people)
+    {
+        Places = new List<string[]>();
+        var index = new Dictionary<ulong, int>();
+        static string Clean(string s) => string.IsNullOrWhiteSpace(s) || s.Length > 64 || s.Any(char.IsControl) ? null : s.Trim();
+        foreach (var p in people)
+        {
+            if (p.CityAddr == 0) continue;
+            if (!index.TryGetValue(p.CityAddr, out int at))
+            {
+                at = -1;
+                string city = Clean(m.IndirectString(p.CityAddr + F.CITY_NAME));
+                if (city != null)
+                {
+                    ulong nat = m.Ptr(p.CityAddr + F.CITY_NATION), region = m.Ptr(p.CityAddr + F.CITY_REGION);
+                    string nation = nat == 0 ? null : Clean(m.IndirectString(nat + F.NATION_SHORT_NAME) ?? m.IndirectString(nat + F.NATION_NAME));
+                    string area = region == 0 ? null : Clean(m.IndirectString(region + F.REGION_NAME));
+                    at = Places.Count;
+                    Places.Add(new[] { city, area, nation });
+                }
+                index[p.CityAddr] = at;
+            }
+            p.Born = at;
+        }
+        Host.Info($"Geboorteplaatsen: {Places.Count:N0} steden.");
+    }
+
     private static List<string> ReadNation(MemScan m, ulong person)
     {
         ulong nat = m.Ptr(person + F.PERO_NATION);
@@ -723,9 +770,9 @@ internal static class Dumper
     // koos bij een verhuurde eerste-elftalspeler willekeurig de moederclub, waarna club en
     // moederclub gelijk werden en de huur onzichtbaar was (26-07: 167 huren op 51.753 spelers,
     // allemaal teamtype 0 — jeugd- en reserveverhuur werd structureel gemist).
-    private static void PickSquad(Dictionary<uint, (string club, int tt, int rep, string div)> squad,
+    private static void PickSquad(Dictionary<uint, (string club, int tt, int rep, string div, int divRep)> squad,
                                   Dictionary<uint, Person> players,
-                                  uint uid, string cname, int tt, int trep, string div)
+                                  uint uid, string cname, int tt, int trep, string div, int divRep)
     {
         // Verhuurde spelers staan ook nog in een selectie van de moederclub. Dat elftal
         // onthouden we apart: TeamType wordt het elftal bij de húúrclub (meestal 0), maar
@@ -737,7 +784,7 @@ internal static class Dumper
         if (pe != null && parent != null && cname == parent && (pe.OwnerTeamType < 0 || tt < pe.OwnerTeamType))
             pe.OwnerTeamType = tt;
 
-        if (!squad.TryGetValue(uid, out var cur)) { squad[uid] = (cname, tt, trep, div); return; }
+        if (!squad.TryGetValue(uid, out var cur)) { squad[uid] = (cname, tt, trep, div, divRep); return; }
 
         bool take;
         if (cur.club == cname)
@@ -758,7 +805,7 @@ internal static class Dumper
                 MultiClubSample.Add($"{name,-24} speelt: {won}  ·  ook in selectie: {lost}  ·  moederclub: {parent ?? "-"}");
             }
         }
-        if (take) squad[uid] = (cname, tt, trep, div);
+        if (take) squad[uid] = (cname, tt, trep, div, divRep);
     }
 
     private static (string name, int rep, string div) ResolveClub(MemScan m, ulong person)
@@ -777,7 +824,10 @@ internal static class Dumper
     // de korte op comp+0x48. Volgorde bewust: de korte naam mist bij niet-gelicentieerde
     // competities de landkwalificatie (heel Spanje werd "Eerste Divisie"); de volledige
     // naam heeft die wel ("Oostenrijkse Eredivisie" — geverifieerd 15-07 via de comp-kaart).
-    private static string CompNameOf(MemScan m, ulong team)
+    private static string CompNameOf(MemScan m, ulong team) => CompOf(m, team).name;
+
+    // Name and reputation (0..200) of the competition a team plays in.
+    private static (string name, int rep) CompOf(MemScan m, ulong team)
     {
         foreach (uint toff in new[] { F.TEAM_COMP, F.TEAM_COMP_ALT })
         {
@@ -785,9 +835,18 @@ internal static class Dumper
             if (comp == 0) continue;
             string s = m.IndirectString(comp + F.COMP_NAME);
             if (!PlausibleClub(s)) s = m.IndirectString(comp + F.COMP_SHORT_NAME);
-            if (PlausibleClub(s)) return s;
+            if (!PlausibleClub(s)) continue;
+            int rep = m.U16(comp + F.COMP_REP);
+            return (s, rep is >= 1 and <= 200 ? rep : 0);
         }
-        return null;
+        return (null, 0);
+    }
+
+    private static int DivRepOf(MemScan m, ulong person)
+    {
+        ulong con = m.Ptr(person + (ulong)F.PERO_FULL_CONTRACT);
+        ulong team = con == 0 ? 0 : m.Ptr(con + F.CON_TEAM);
+        return team == 0 ? 0 : CompOf(m, team).rep;
     }
 
     // Clubobject: een teamvector [club+0x18, club+0x20) met 1..64 teams en een leesbare naam.
@@ -1015,7 +1074,12 @@ internal sealed class Person
     public bool SetForRelease;
     public int CurRep;
     public int WorldRep;
+    public int HomeRep;
     public int ClubRep;
+    public int DivRep;          // competitiereputatie 0..200
+    public string FullName;
+    public ulong CityAddr;      // geboorteplaats (city-object)
+    public int Born = -1;       // index in Dumper.Places
     public int Ambition;
     public int Loyalty;
     public int Professionalism;

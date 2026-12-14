@@ -57,6 +57,17 @@ internal sealed class Fields
     public uint PERO_SECOND_NAME { get; private set; } = 0x58;
     public uint PERO_COMMON_NAME { get; private set; } = 0x60;
     public uint PERO_NATION { get; private set; } = 0x68;      // ptr → nation
+    // FM Gomez, checked read-only on FM 27.2.0 (Steam) on 14 Dec 2026 against 132,140 players:
+    // full name is an indirect string (set for ~40%, e.g. "Lamine Yamal Nasraoui Ebana");
+    // place of birth points to a city: +0x18 name, +0x20 nation, +0x38 local region
+    // (region +0x18 name, e.g. "East Midlands", "País Vasco", "Canarias"). Leeds for
+    // Haaland, London for Kane and Saka, Manchester for Palmer.
+    public uint PERO_FULL_NAME { get; private set; } = 0x40;
+    public uint PERO_BIRTH_CITY { get; private set; } = 0x80;
+    public uint CITY_NAME { get; private set; } = 0x18;
+    public uint CITY_NATION { get; private set; } = 0x20;
+    public uint CITY_REGION { get; private set; } = 0x38;
+    public uint REGION_NAME { get; private set; } = 0x18;
     public uint PERO_DOB { get; private set; } = 0x88;         // u32 FM-datum
     public uint PERO_FULL_CONTRACT { get; private set; } = 0xA8; // ptr → contract-object
     // ptr → 15 bytes (1..20): voorkeur per functiegroep, hoogste = FM's "Voorkeursbaan".
@@ -89,6 +100,8 @@ internal sealed class Fields
     public uint TEAM_COMP_ALT { get; private set; } = 0x60;     // idem (beide wezen naar de Eredivisie)
     public uint COMP_NAME { get; private set; } = 0x40;         // indirecte string, volledige (sponsor)naam
     public uint COMP_SHORT_NAME { get; private set; } = 0x48;   // indirecte string, korte naam ("Eredivisie")
+    // Competition reputation, 0..200 (Premier League 189, Championship 136, Esiliiga 46 on 27.2).
+    public uint COMP_REP { get; private set; } = 0x188;
 
     // Fixture/schema-object van een team: [team+0xA0]; +0x94 = eerstvolgende wedstrijddatum
     // (= "vandaag" op wedstrijddagen, anders enkele dagen vooruit). Gepind 15-07-2026.
