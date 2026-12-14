@@ -12,7 +12,12 @@ $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $repo = 'JLHITS/FM-Gomez'
 $tag = "v$Version"
-function Assert-GomezSuccess([string]$operation) {
+# git and gh report progress on stderr. Windows PowerShell 5.1 turns that into a terminating
+# error under Stop when output is redirected, so they run with Continue and are judged by exit code.
+function Invoke-GomezNative([string]$operation, [scriptblock]$command) {
+    $saved = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { & $command } finally { $ErrorActionPreference = $saved }
     if ($LASTEXITCODE -ne 0) { throw "$operation failed ($LASTEXITCODE)" }
 }
 
@@ -46,12 +51,12 @@ try {
 
     # 4. Commit, tag and push
     if ($bumped -ne $text) {
-        git add -- 'src/FM Gomez.csproj'; Assert-GomezSuccess 'Staging the version'
-        git commit -m "Release $tag"; Assert-GomezSuccess 'Version commit'
+        Invoke-GomezNative 'Staging the version' { git add -- 'src/FM Gomez.csproj' }
+        Invoke-GomezNative 'Version commit' { git commit -m "Release $tag" }
     }
-    git tag -a $tag -m "FM Gomez $Version"; Assert-GomezSuccess 'Tagging'
-    git push origin $branch; Assert-GomezSuccess 'Pushing the branch'
-    git push origin "refs/tags/$tag"; Assert-GomezSuccess 'Pushing the tag'
+    Invoke-GomezNative 'Tagging' { git tag -a $tag -m "FM Gomez $Version" }
+    Invoke-GomezNative 'Pushing the branch' { git push origin $branch }
+    Invoke-GomezNative 'Pushing the tag' { git push origin "refs/tags/$tag" }
 
     # 5. Publish
     $ghArgs = @('release', 'create', $tag, $asset, "$asset.sha256", '--repo', $repo, '--title', "FM Gomez $Version", '--verify-tag')
@@ -59,7 +64,7 @@ try {
     elseif ($Notes) { $ghArgs += @('--notes', $Notes) }
     else { $ghArgs += '--generate-notes' }
     if ($Draft) { $ghArgs += '--draft' }
-    & gh @ghArgs; Assert-GomezSuccess 'Creating the GitHub release'
+    Invoke-GomezNative 'Creating the GitHub release' { & gh @ghArgs }
     Write-Host "Published $tag  sha256 $hash"
 }
 finally { Pop-Location }
